@@ -91,7 +91,7 @@ func (s *Service) Connect(name string, _ *struct{}) error {
 	if app, other := s.bridge.appClaimedBy(cfg.Interface.IncludedApps, name); other != "" {
 		return fmt.Errorf("profile %q includes %s, which the connected profile %q already routes — an app can only go through one tunnel at a time", name, app, other)
 	}
-	if fullTunnelForSelection(len(cfg.Interface.IncludedApps), len(cfg.Interface.IncludedDomainLists)) {
+	if profileDomainSelection(cfg.Name, cfg.Interface.IncludedDomainLists).fullTunnel(len(cfg.Interface.IncludedApps)) {
 		for _, other := range s.bridge.TunnelNames() {
 			if s.bridge.tunnel(other).isFullTunnel() {
 				return fmt.Errorf("profile %q routes all traffic, and so does the connected profile %q — only one such profile can be connected at a time", name, other)
@@ -201,7 +201,8 @@ func (s *Service) SaveProfile(cfg conf.Config, _ *struct{}) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	live := s.connectedLocked(cfg.Name)
-	if live && fullTunnelForSelection(len(cfg.Interface.IncludedApps), len(cfg.Interface.IncludedDomainLists)) {
+	selection := profileDomainSelection(cfg.Name, cfg.Interface.IncludedDomainLists)
+	if live && selection.fullTunnel(len(cfg.Interface.IncludedApps)) {
 		if other := s.bridge.otherFullTunnel(cfg.Name); other != "" {
 			return fmt.Errorf("profile %q already routes all traffic; only one full tunnel can be connected", other)
 		}
@@ -222,7 +223,7 @@ func (s *Service) SaveProfile(cfg conf.Config, _ *struct{}) error {
 	// dropping every other in-flight connection with it) just to change
 	// which apps route through it.
 	if live {
-		s.bridge.UpdateTunnel(cfg.Name, cfg.Interface.IncludedApps, resolveDomainLists(effectiveDomainLists(cfg.Name, cfg.Interface.IncludedDomainLists)), len(cfg.Interface.IncludedDomainLists))
+		s.bridge.UpdateTunnel(cfg.Name, cfg.Interface.IncludedApps, resolveDomainLists(selection.active), selection.restrictionCount())
 	}
 	return nil
 }
@@ -390,13 +391,23 @@ func (s *Service) LoadDomainList(name string, reply *[]string) error {
 }
 
 func (s *Service) DeleteDomainList(name string, _ *struct{}) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var routes map[string]DomainRoute
+	if err := s.GetDomainRouteSettings(struct{}{}, &routes); err != nil {
+		return err
+	}
+	delete(routes, name)
+	if err := s.validateDomainRoutesLocked(routes); err != nil {
+		return err
+	}
 	if err := deleteDomainList(name); err != nil {
 		return err
 	}
 	if err := changeDomainRouteReferences(name, "", ""); err != nil {
 		return err
 	}
-	return s.refreshDomainList(name)
+	return s.refreshDomainRoutesLocked()
 }
 
 // winService adapts Service to svc.Handler for svc.Run.

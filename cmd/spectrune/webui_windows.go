@@ -9,14 +9,11 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -172,11 +169,13 @@ func setWindowIconFromResource(hwnd uintptr) {
 // site below for why this is pre-formatted text rather than the raw
 // conf.Config.
 type ProfileDetails struct {
-	ConfigText          string
-	IncludedApps        []string
-	IncludedDomainLists []string
-	AutoConnect         bool
-	Hotkey              string
+	ConfigText           string
+	IncludedApps         []string
+	IncludedDomainLists  []string
+	EffectiveDomainLists []string
+	DisabledDomainLists  int
+	AutoConnect          bool
+	Hotkey               string
 }
 
 // writeUIHTMLFile writes html to a stable, per-user path — the same path
@@ -418,75 +417,6 @@ func runGUI(retryMutex bool) {
 	time.Sleep(300 * time.Millisecond)
 }
 
-// asyncBindingsJS defines window.<name>(...) for every bindAsync binding:
-// the call starts the Go side through the synchronous __start_<name>
-// binding, which returns at once, and the promise settles when the Go
-// goroutine reports back through __asyncDone.
-const asyncBindingsJS = `(function () {
-	var pending = {}, next = 0;
-	window.__asyncDone = function (id, err, res) {
-		var p = pending[id];
-		delete pending[id];
-		if (!p) return;
-		if (err !== null) p.reject(err); else p.resolve(res);
-	};
-	window.__bindAsync = function (name) {
-		window[name] = function () {
-			var args = Array.prototype.slice.call(arguments);
-			return new Promise(function (resolve, reject) {
-				var id = ++next;
-				pending[id] = { resolve: resolve, reject: reject };
-				window['__start_' + name](id, args).catch(function (e) {
-					delete pending[id];
-					reject(e);
-				});
-			});
-		};
-	};
-})();`
-
-// bindAsync is w.Bind for handlers that may take a while. go-webview2
-// runs bindings synchronously inside WebView2's message handler, on the
-// UI thread, so a slow service call froze the whole window: Connect
-// creating the Wintun adapter took long enough on win10 (2026-10-20) for
-// Windows to mark the window "Не отвечает", with the connecting animation
-// stopped exactly when it should play. fn must return (value, error) or
-// error; it runs on its own goroutine.
-func bindAsync(w webview2.WebView, name string, fn interface{}) error {
-	v := reflect.ValueOf(fn)
-	t := v.Type()
-	w.Init("window.__bindAsync(" + strconv.Quote(name) + ");")
-	return w.Bind("__start_"+name, func(id int, raw []json.RawMessage) error {
-		if len(raw) != t.NumIn() {
-			return fmt.Errorf("%s: want %d arguments, got %d", name, t.NumIn(), len(raw))
-		}
-		args := make([]reflect.Value, len(raw))
-		for i := range raw {
-			p := reflect.New(t.In(i))
-			if err := json.Unmarshal(raw[i], p.Interface()); err != nil {
-				return err
-			}
-			args[i] = p.Elem()
-		}
-		go func() {
-			out := v.Call(args)
-			errV, res := out[len(out)-1], interface{}(nil)
-			if len(out) == 2 {
-				res = out[0].Interface()
-			}
-			js := fmt.Sprintf("window.__asyncDone(%d, null, null)", id)
-			if !errV.IsNil() {
-				msg, _ := json.Marshal(errV.Interface().(error).Error())
-				js = fmt.Sprintf("window.__asyncDone(%d, %s)", id, msg)
-			} else if b, err := json.Marshal(res); err == nil {
-				js = fmt.Sprintf("window.__asyncDone(%d, null, %s)", id, b)
-			}
-			w.Dispatch(func() { w.Eval(js) })
-		}()
-		return nil
-	})
-}
-
 // bindAPI exposes Go functions as window.<name>(...) promises in the page
 // (see jchv/go-webview2's Bind doc — each call is proxied over the
 // WebView2 message channel and JSON-marshaled both ways). Every handler
@@ -499,7 +429,7 @@ func bindAPI(w webview2.WebView) {
 	}
 	w.Init(asyncBindingsJS)
 
-	must(w.Bind("listProfiles", func() ([]string, error) {
+	must(bindAsync(w, "listProfiles", func() ([]string, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return nil, err
@@ -512,7 +442,7 @@ func bindAPI(w webview2.WebView) {
 		return names, nil
 	}))
 
-	must(w.Bind("loadProfile", func(name string) (*ProfileDetails, error) {
+	must(bindAsync(w, "loadProfile", func(name string) (*ProfileDetails, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return nil, err
@@ -529,16 +459,23 @@ func bindAPI(w webview2.WebView) {
 		// string) — reconstructing wg-quick text from that in JS produced
 		// literal "10,4,0,3/32" garbage. ToWgQuick() is the same
 		// serializer every other save path in this app already trusts.
+		var routes map[string]DomainRoute
+		if err := client.Call("Bridge.GetDomainRouteSettings", struct{}{}, &routes); err != nil {
+			return nil, err
+		}
+		selection := selectDomainLists(name, cfg.Interface.IncludedDomainLists, routes)
 		return &ProfileDetails{
-			ConfigText:          cfg.ToWgQuick(),
-			IncludedApps:        cfg.Interface.IncludedApps,
-			IncludedDomainLists: cfg.Interface.IncludedDomainLists,
-			AutoConnect:         cfg.Interface.AutoConnect,
-			Hotkey:              cfg.Interface.Hotkey,
+			ConfigText:           cfg.ToWgQuick(),
+			IncludedApps:         cfg.Interface.IncludedApps,
+			IncludedDomainLists:  cfg.Interface.IncludedDomainLists,
+			EffectiveDomainLists: selection.active,
+			DisabledDomainLists:  selection.disabled,
+			AutoConnect:          cfg.Interface.AutoConnect,
+			Hotkey:               cfg.Interface.Hotkey,
 		}, nil
 	}))
 
-	must(w.Bind("saveProfile", func(name, wgQuickText string, includedApps []string, includedDomainLists []string, autoConnect bool, hotkey string) error {
+	must(bindAsync(w, "saveProfile", func(name, wgQuickText string, includedApps []string, includedDomainLists []string, autoConnect bool, hotkey string) error {
 		if !profileNameIsValid(name) {
 			return fmt.Errorf("profile name %q is not valid", name)
 		}
@@ -563,7 +500,7 @@ func bindAPI(w webview2.WebView) {
 		return client.Call("Bridge.SaveProfile", *cfg, &struct{}{})
 	}))
 
-	must(w.Bind("deleteProfile", func(name string) error {
+	must(bindAsync(w, "deleteProfile", func(name string) error {
 		client, err := ipcDial()
 		if err != nil {
 			return err
@@ -572,7 +509,7 @@ func bindAPI(w webview2.WebView) {
 		return client.Call("Bridge.DeleteProfile", name, &struct{}{})
 	}))
 
-	must(w.Bind("renameProfile", func(oldName, newName string) error {
+	must(bindAsync(w, "renameProfile", func(oldName, newName string) error {
 		if !profileNameIsValid(newName) {
 			return fmt.Errorf("profile name %q is not valid", newName)
 		}
@@ -624,11 +561,31 @@ func bindAPI(w webview2.WebView) {
 		return &state, nil
 	}))
 
+	must(bindAsync(w, "getAutoUpdateEnabled", func() (bool, error) {
+		client, err := ipcDial()
+		if err != nil {
+			return false, err
+		}
+		defer client.Close()
+		var enabled bool
+		err = client.Call("Bridge.GetAutoUpdateEnabled", struct{}{}, &enabled)
+		return enabled, err
+	}))
+
+	must(bindAsync(w, "setAutoUpdateEnabled", func(enabled bool) error {
+		client, err := ipcDial()
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		return client.Call("Bridge.SetAutoUpdateEnabled", enabled, &struct{}{})
+	}))
+
 	// checkForUpdateNow backs the "Check for updates" button in
 	// webui_html.go's settings panel — see update_windows.go's
 	// CheckForUpdateNow (bypasses the once-per-launch throttle, reports
 	// back immediately, installs in the background if newer).
-	must(w.Bind("checkForUpdateNow", func() (*UpdateCheckReply, error) {
+	must(bindAsync(w, "checkForUpdateNow", func() (*UpdateCheckReply, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return nil, err
@@ -649,7 +606,7 @@ func bindAPI(w webview2.WebView) {
 	// unreachable (mid msiexec run) the overlay should already be
 	// showing from the last successful poll that caught
 	// updateInProgress==true during the download phase.
-	must(w.Bind("getUpdateInProgress", func() (bool, error) {
+	must(bindAsync(w, "getUpdateInProgress", func() (bool, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return false, err
@@ -934,23 +891,23 @@ func bindAPI(w webview2.WebView) {
 		return nil
 	}))
 
-	must(w.Bind("getDomainRoutes", func() (map[string]string, error) {
+	must(bindAsync(w, "getDomainRoutes", func() (map[string]DomainRoute, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return nil, err
 		}
 		defer client.Close()
-		var routes map[string]string
-		err = client.Call("Bridge.GetDomainRoutes", struct{}{}, &routes)
+		var routes map[string]DomainRoute
+		err = client.Call("Bridge.GetDomainRouteSettings", struct{}{}, &routes)
 		return routes, err
 	}))
-	must(w.Bind("setDomainRoute", func(list, profile string) error {
+	must(bindAsync(w, "setDomainRoute", func(list, profile string, disabled bool) error {
 		client, err := ipcDial()
 		if err != nil {
 			return err
 		}
 		defer client.Close()
-		return client.Call("Bridge.SetDomainRoute", DomainRouteRequest{List: list, Profile: profile}, &struct{}{})
+		return client.Call("Bridge.SetDomainRoute", DomainRouteRequest{List: list, Profile: profile, Disabled: disabled}, &struct{}{})
 	}))
 	must(w.Bind("listDomainLists", func() ([]string, error) {
 		client, err := ipcDial()
@@ -999,7 +956,7 @@ func bindAPI(w webview2.WebView) {
 		return client.Call("Bridge.DeleteDomainList", name, &struct{}{})
 	}))
 
-	must(w.Bind("listInstalledApps", func() ([]installedApp, error) {
+	must(bindAsync(w, "listInstalledApps", func() ([]installedApp, error) {
 		return enumerateInstalledApps(), nil
 	}))
 

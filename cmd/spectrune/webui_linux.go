@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/webview/webview_go"
@@ -31,11 +32,13 @@ const guiWindowTitle = "Spectrune"
 // ProfileDetails mirrors webui_windows.go's — same JSON shape the shared
 // webUIHTML JS already expects.
 type ProfileDetails struct {
-	ConfigText          string
-	IncludedApps        []string
-	IncludedDomainLists []string
-	AutoConnect         bool
-	Hotkey              string
+	ConfigText           string
+	IncludedApps         []string
+	IncludedDomainLists  []string
+	EffectiveDomainLists []string
+	DisabledDomainLists  int
+	AutoConnect          bool
+	Hotkey               string
 }
 
 // installedApp mirrors installedapps_windows.go's shape ({Name, Path}) —
@@ -90,7 +93,7 @@ func runGUI(retry bool) {
 	// ("у меня прыгает окно", 2026-09-23).
 	w.SetSize(613, 700, webview.HintNone)
 
-	bindAPI(w)
+	closeBindings := bindAPI(w)
 	startHotkeyManager()
 	go checkForUpdateOnLaunch()
 	// checkForUpdateOnLaunch above is fire-and-forget by design (never
@@ -144,6 +147,7 @@ func runGUI(retry bool) {
 		w.Navigate("file://" + htmlPath)
 	}
 	w.Run()
+	closeBindings()
 	if stopPoll != nil {
 		close(stopPoll)
 	}
@@ -156,8 +160,30 @@ func must(err error) {
 	}
 }
 
-func bindAPI(w webview.WebView) {
-	must(w.Bind("listProfiles", func() ([]string, error) {
+type linuxAsyncWebView struct {
+	webview.WebView
+	mu     sync.Mutex
+	closed bool
+}
+
+func (w *linuxAsyncWebView) Dispatch(fn func()) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.closed {
+		w.WebView.Dispatch(fn)
+	}
+}
+
+func (w *linuxAsyncWebView) close() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+}
+
+func bindAPI(w webview.WebView) func() {
+	async := &linuxAsyncWebView{WebView: w}
+	w.Init(asyncBindingsJS)
+	must(bindAsync(async, "listProfiles", func() ([]string, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return nil, err
@@ -170,7 +196,7 @@ func bindAPI(w webview.WebView) {
 		return names, nil
 	}))
 
-	must(w.Bind("loadProfile", func(name string) (*ProfileDetails, error) {
+	must(bindAsync(async, "loadProfile", func(name string) (*ProfileDetails, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return nil, err
@@ -180,16 +206,23 @@ func bindAPI(w webview.WebView) {
 		if err := client.Call("Bridge.LoadProfile", name, &cfg); err != nil {
 			return nil, err
 		}
+		var routes map[string]DomainRoute
+		if err := client.Call("Bridge.GetDomainRouteSettings", struct{}{}, &routes); err != nil {
+			return nil, err
+		}
+		selection := selectDomainLists(name, cfg.IncludedDomainLists, routes)
 		return &ProfileDetails{
-			ConfigText:          cfg.ToWgQuick(),
-			IncludedApps:        cfg.IncludedApps,
-			IncludedDomainLists: cfg.IncludedDomainLists,
-			AutoConnect:         cfg.AutoConnect,
-			Hotkey:              cfg.Hotkey,
+			ConfigText:           cfg.ToWgQuick(),
+			IncludedApps:         cfg.IncludedApps,
+			IncludedDomainLists:  cfg.IncludedDomainLists,
+			EffectiveDomainLists: selection.active,
+			DisabledDomainLists:  selection.disabled,
+			AutoConnect:          cfg.AutoConnect,
+			Hotkey:               cfg.Hotkey,
 		}, nil
 	}))
 
-	must(w.Bind("saveProfile", func(name, wgQuickText string, includedApps []string, includedDomainLists []string, autoConnect bool, hotkey string) error {
+	must(bindAsync(async, "saveProfile", func(name, wgQuickText string, includedApps []string, includedDomainLists []string, autoConnect bool, hotkey string) error {
 		if !profileNameIsValid(name) {
 			return fmt.Errorf("profile name %q is not valid", name)
 		}
@@ -209,7 +242,7 @@ func bindAPI(w webview.WebView) {
 		return client.Call("Bridge.SaveProfile", *cfg, &struct{}{})
 	}))
 
-	must(w.Bind("deleteProfile", func(name string) error {
+	must(bindAsync(async, "deleteProfile", func(name string) error {
 		client, err := ipcDial()
 		if err != nil {
 			return err
@@ -218,7 +251,7 @@ func bindAPI(w webview.WebView) {
 		return client.Call("Bridge.DeleteProfile", name, &struct{}{})
 	}))
 
-	must(w.Bind("renameProfile", func(oldName, newName string) error {
+	must(bindAsync(async, "renameProfile", func(oldName, newName string) error {
 		if !profileNameIsValid(newName) {
 			return fmt.Errorf("profile name %q is not valid", newName)
 		}
@@ -230,7 +263,7 @@ func bindAPI(w webview.WebView) {
 		return client.Call("Bridge.RenameProfile", RenameProfileRequest{OldName: oldName, NewName: newName}, &struct{}{})
 	}))
 
-	must(w.Bind("connect", func(name string) error {
+	must(bindAsync(async, "connect", func(name string) error {
 		client, err := ipcDial()
 		if err != nil {
 			return err
@@ -239,7 +272,7 @@ func bindAPI(w webview.WebView) {
 		return client.Call("Bridge.Connect", name, &struct{}{})
 	}))
 
-	must(w.Bind("disconnect", func() error {
+	must(bindAsync(async, "disconnect", func() error {
 		client, err := ipcDial()
 		if err != nil {
 			return err
@@ -248,7 +281,7 @@ func bindAPI(w webview.WebView) {
 		return client.Call("Bridge.Disconnect", struct{}{}, &struct{}{})
 	}))
 
-	must(w.Bind("getState", func() (*StateReply, error) {
+	must(bindAsync(async, "getState", func() (*StateReply, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return nil, err
@@ -261,11 +294,31 @@ func bindAPI(w webview.WebView) {
 		return &state, nil
 	}))
 
+	must(bindAsync(async, "getAutoUpdateEnabled", func() (bool, error) {
+		client, err := ipcDial()
+		if err != nil {
+			return false, err
+		}
+		defer client.Close()
+		var enabled bool
+		err = client.Call("Bridge.GetAutoUpdateEnabled", struct{}{}, &enabled)
+		return enabled, err
+	}))
+
+	must(bindAsync(async, "setAutoUpdateEnabled", func(enabled bool) error {
+		client, err := ipcDial()
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		return client.Call("Bridge.SetAutoUpdateEnabled", enabled, &struct{}{})
+	}))
+
 	// checkForUpdateNow backs the "Check for updates" button in
 	// webui_html.go's settings panel — see update_linux.go's
 	// CheckForUpdateNow (bypasses the once-per-launch throttle, reports
 	// back immediately, installs in the background if newer).
-	must(w.Bind("checkForUpdateNow", func() (*UpdateCheckReply, error) {
+	must(bindAsync(async, "checkForUpdateNow", func() (*UpdateCheckReply, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return nil, err
@@ -286,7 +339,7 @@ func bindAPI(w webview.WebView) {
 	// unreachable (mid dpkg -i) the overlay should already be showing
 	// from the last successful poll that caught updateInProgress==true
 	// during the download phase.
-	must(w.Bind("getUpdateInProgress", func() (bool, error) {
+	must(bindAsync(async, "getUpdateInProgress", func() (bool, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return false, err
@@ -370,7 +423,7 @@ func bindAPI(w webview.WebView) {
 	// unlike Windows' registry-based enumeration, .desktop scanning itself
 	// needs no privilege, but launching one into the tunnel's namespace
 	// does, so both are exposed the same way for consistency.
-	must(w.Bind("listInstalledApps", func() ([]installedApp, error) {
+	must(bindAsync(async, "listInstalledApps", func() ([]installedApp, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return nil, err
@@ -497,23 +550,23 @@ func bindAPI(w webview.WebView) {
 		return client.Call("Bridge.DeleteAppPreset", name, &struct{}{})
 	}))
 
-	must(w.Bind("getDomainRoutes", func() (map[string]string, error) {
+	must(bindAsync(async, "getDomainRoutes", func() (map[string]DomainRoute, error) {
 		client, err := ipcDial()
 		if err != nil {
 			return nil, err
 		}
 		defer client.Close()
-		var routes map[string]string
-		err = client.Call("Bridge.GetDomainRoutes", struct{}{}, &routes)
+		var routes map[string]DomainRoute
+		err = client.Call("Bridge.GetDomainRouteSettings", struct{}{}, &routes)
 		return routes, err
 	}))
-	must(w.Bind("setDomainRoute", func(list, profile string) error {
+	must(bindAsync(async, "setDomainRoute", func(list, profile string, disabled bool) error {
 		client, err := ipcDial()
 		if err != nil {
 			return err
 		}
 		defer client.Close()
-		return client.Call("Bridge.SetDomainRoute", DomainRouteRequest{List: list, Profile: profile}, &struct{}{})
+		return client.Call("Bridge.SetDomainRoute", DomainRouteRequest{List: list, Profile: profile, Disabled: disabled}, &struct{}{})
 	}))
 	must(w.Bind("listDomainLists", func() ([]string, error) {
 		client, err := ipcDial()
@@ -575,6 +628,7 @@ func bindAPI(w webview.WebView) {
 		suggested := strings.TrimSuffix(base, filepath.Ext(base))
 		return &ImportedConfig{SuggestedName: suggested, Text: string(data)}, nil
 	}))
+	return async.close
 }
 
 // zenityFilePicker shells out to zenity (present on GNOME/Cinnamon/most

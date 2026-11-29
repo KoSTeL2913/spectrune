@@ -1,6 +1,9 @@
 package main
 
-import "path/filepath"
+import (
+	"fmt"
+	"path/filepath"
+)
 
 func domainRouteSettingsPath() (string, error) {
 	dir, err := profilesDirectory()
@@ -30,10 +33,12 @@ func (s *Service) refreshDomainRoutesLocked() error {
 			b.tunMu.Unlock()
 			return err
 		}
-		domains := resolveDomainLists(effectiveDomainLists(nt.name, cfg.Interface.IncludedDomainLists))
+		selection := profileDomainSelection(nt.name, cfg.Interface.IncludedDomainLists)
+		domains := resolveDomainLists(selection.active)
 		nt.t.mu.Lock()
 		nt.t.domains = domains
-		nt.t.priorityDomains = resolveDomainLists(explicitDomainLists(nt.name))
+		nt.t.priorityDomains = resolveDomainLists(selection.explicit)
+		nt.t.domainListCount = selection.restrictionCount()
 		nt.t.domainAnswers = make(map[string][]string)
 		for name, ips := range answers {
 			if matchingSelectedDomain(name, domains) != "" {
@@ -45,6 +50,28 @@ func (s *Service) refreshDomainRoutesLocked() error {
 		nt.t.mu.Unlock()
 	}
 	b.tunMu.Unlock()
+	b.syncFullTunnelExtras()
 	b.closeStaleConns()
+	return nil
+}
+
+// Caller holds the service lock and supplies the proposed bindings.
+func (s *Service) validateDomainRoutesLocked(routes map[string]DomainRoute) error {
+	if s.bridge == nil {
+		return nil
+	}
+	var fullProfile string
+	for _, name := range s.bridge.TunnelNames() {
+		cfg, err := loadProfile(name)
+		if err != nil {
+			return err
+		}
+		if selectDomainLists(name, cfg.Interface.IncludedDomainLists, routes).fullTunnel(len(cfg.Interface.IncludedApps)) {
+			if fullProfile != "" {
+				return fmt.Errorf("profiles %q and %q would both route all traffic", fullProfile, name)
+			}
+			fullProfile = name
+		}
+	}
 	return nil
 }

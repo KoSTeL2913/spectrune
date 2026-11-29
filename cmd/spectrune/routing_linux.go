@@ -256,23 +256,25 @@ func (b *LinuxBridge) Start(cfg *LinuxConfig) error {
 	b.mu.Unlock()
 	go b.matchLoop(stopCh, doneCh)
 
+	selection := profileDomainSelection(cfg.Name, cfg.IncludedDomainLists)
+	domains := resolveDomainLists(selection.active)
 	sniffer := newDomainSniffer()
-	sniffer.setDomains(resolveDomainLists(effectiveDomainLists(cfg.Name, cfg.IncludedDomainLists)))
+	sniffer.setDomains(domains)
 	if err := sniffer.start(); err != nil {
 		log.Printf("domainSniffer.start: %v (domain-based routing unavailable this session)", err)
 	} else {
 		b.sniffer = sniffer
 	}
 
-	b.syncFullTunnel(fullTunnelForSelection(len(cfg.IncludedApps), len(cfg.IncludedDomainLists)))
+	b.syncFullTunnel(selection.fullTunnel(len(cfg.IncludedApps)))
 	proxy, err := startDomainDNSProxy(cfg.Address, cfg.DNS, sniffer.handleDNSPayload)
 	if err != nil {
 		b.Stop()
 		return fmt.Errorf("domain DNS proxy: %w", err)
 	}
 	b.domainDNS = proxy
-	if len(effectiveDomainLists(cfg.Name, cfg.IncludedDomainLists)) > 0 {
-		if err = proxy.setDomains(resolveDomainLists(effectiveDomainLists(cfg.Name, cfg.IncludedDomainLists))); err != nil {
+	if len(selection.active) > 0 {
+		if err = proxy.setDomains(domains); err != nil {
 			b.Stop()
 			return err
 		}
@@ -321,11 +323,24 @@ func (b *LinuxBridge) Stop() {
 // UpdateSelection applies both selectors together so switching to domain-only
 // routing never briefly enables the full-tunnel catch-all.
 func (b *LinuxBridge) UpdateSelection(apps, domainLists []string) {
+	b.updateSelection(apps, profileDomainSelection(b.profileName, domainLists))
+}
+
+func (b *LinuxBridge) updateSelection(apps []string, selection domainSelection) {
 	b.mu.Lock()
 	b.includedApps = resolveAppBinaries(apps)
 	b.mu.Unlock()
-	b.syncFullTunnel(fullTunnelForSelection(len(apps), len(domainLists)))
-	b.UpdateIncludedDomainLists(domainLists)
+	full := selection.fullTunnel(len(apps))
+	b.syncFullTunnel(full)
+	domains := resolveDomainLists(selection.active)
+	if b.sniffer != nil {
+		b.sniffer.setDomains(domains)
+	}
+	if b.domainDNS != nil && !full {
+		if err := b.domainDNS.setDomains(domains); err != nil {
+			log.Printf("domain DNS: %v", err)
+		}
+	}
 }
 
 // syncFullTunnel applies or removes the full-tunnel rules to match the
@@ -420,19 +435,6 @@ func nextPrio(p string) string {
 // usually has nothing to remove (split mode, a fresh Start).
 func runCmdQuiet(name string, args ...string) {
 	exec.Command(name, args...).Run()
-}
-
-// UpdateIncludedDomainLists swaps which domain lists are enabled without
-// a reconnect — same reasoning as UpdateIncludedApps.
-func (b *LinuxBridge) UpdateIncludedDomainLists(listNames []string) {
-	if b.sniffer != nil {
-		b.sniffer.setDomains(resolveDomainLists(effectiveDomainLists(b.profileName, listNames)))
-		if b.domainDNS != nil && !b.full {
-			if err := b.domainDNS.setDomains(resolveDomainLists(effectiveDomainLists(b.profileName, listNames))); err != nil {
-				log.Printf("domain DNS: %v", err)
-			}
-		}
-	}
 }
 
 // matchLoop periodically scans /proc for already-running processes that

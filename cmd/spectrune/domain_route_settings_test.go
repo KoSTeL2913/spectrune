@@ -1,12 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
 
 func TestExplicitDomainOwnership(t *testing.T) {
-	routes := map[string]string{"work": "third", "video": "second"}
+	routes := map[string]DomainRoute{"work": {Profile: "third"}, "video": {Profile: "second"}}
 	for _, tc := range []struct {
 		profile        string
 		included, want []string
@@ -15,19 +16,53 @@ func TestExplicitDomainOwnership(t *testing.T) {
 		{"second", []string{"work"}, []string{"video"}},
 		{"third", nil, []string{"work"}},
 	} {
-		if got := effectiveDomainListsFor(tc.profile, tc.included, routes); !reflect.DeepEqual(got, tc.want) {
+		if got := selectDomainLists(tc.profile, tc.included, routes).active; !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("%s got %v want %v", tc.profile, got, tc.want)
 		}
 	}
-	routes["work"] = "second"
-	if got := effectiveDomainListsFor("second", nil, routes); !reflect.DeepEqual(got, []string{"video", "work"}) {
+	routes["work"] = DomainRoute{Profile: "second"}
+	if got := selectDomainLists("second", nil, routes).active; !reflect.DeepEqual(got, []string{"video", "work"}) {
 		t.Fatalf("live reassignment: %v", got)
 	}
-	if got := effectiveDomainListsFor("third", []string{"work"}, routes); len(got) != 0 {
+	if got := selectDomainLists("third", []string{"work"}, routes).active; len(got) != 0 {
 		t.Fatal("old owner still claims domain list")
 	}
 	delete(routes, "work")
-	if got := effectiveDomainListsFor("first", []string{"work"}, routes); !reflect.DeepEqual(got, []string{"work"}) {
+	if got := selectDomainLists("first", []string{"work"}, routes).active; !reflect.DeepEqual(got, []string{"work"}) {
 		t.Fatal("clearing assignment did not restore membership")
+	}
+}
+
+func TestDisabledDomainBinding(t *testing.T) {
+	routes := map[string]DomainRoute{
+		"OPNsense": {Profile: "second", Disabled: true},
+		"work":     {Profile: "first"},
+	}
+	data, err := json.Marshal(routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]DomainRoute
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(saved, routes) {
+		t.Fatalf("round trip: got %v, want %v", saved, routes)
+	}
+	for _, profile := range []string{"first", "second"} {
+		selection := selectDomainLists(profile, []string{"OPNsense"}, saved)
+		for _, name := range selection.active {
+			if name == "OPNsense" {
+				t.Fatal("disabled list is active on", profile)
+			}
+		}
+		if selection.fullTunnel(0) {
+			t.Fatal("disabling the bound list enabled a full tunnel on", profile)
+		}
+	}
+	saved["OPNsense"] = DomainRoute{Profile: "second"}
+	selection := selectDomainLists("second", nil, saved)
+	if selection.fullTunnel(0) || !reflect.DeepEqual(selection.explicit, []string{"OPNsense"}) {
+		t.Fatalf("reenabled list: %+v", selection)
 	}
 }

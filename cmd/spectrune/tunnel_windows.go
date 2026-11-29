@@ -139,9 +139,10 @@ func newOutboundTunnel(cfg *conf.Config, realIfaceIndex uint32) (*outboundTunnel
 
 	included := buildIncludedApps(cfg.Interface.IncludedApps)
 
-	resolvedDomains := resolveDomainLists(effectiveDomainLists(cfg.Name, cfg.Interface.IncludedDomainLists))
+	selection := profileDomainSelection(cfg.Name, cfg.Interface.IncludedDomainLists)
+	resolvedDomains := resolveDomainLists(selection.active)
 	if len(resolvedDomains) > 0 {
-		log.Printf("newOutboundTunnel: domain lists %v resolved to %v", cfg.Interface.IncludedDomainLists, resolvedDomains)
+		log.Printf("newOutboundTunnel: domain lists %v resolved to %v", selection.active, resolvedDomains)
 	}
 
 	return &outboundTunnel{
@@ -150,9 +151,9 @@ func newOutboundTunnel(cfg *conf.Config, realIfaceIndex uint32) (*outboundTunnel
 		privateKey:      cfg.Interface.PrivateKey,
 		dns:             dns,
 		includedApps:    included,
-		domainListCount: len(cfg.Interface.IncludedDomainLists),
+		domainListCount: selection.restrictionCount(),
 		domains:         resolvedDomains,
-		priorityDomains: resolveDomainLists(explicitDomainLists(cfg.Name)),
+		priorityDomains: resolveDomainLists(selection.explicit),
 		domainIPs:       make(map[string]bool),
 	}, nil
 }

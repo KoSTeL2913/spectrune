@@ -79,7 +79,7 @@ func checkForUpdateOnLaunch() {
 // path, not a user pressing a button (that's CheckForUpdateNow below).
 func (s *Service) CheckAndInstallUpdate(_ struct{}, _ *struct{}) error {
 	go func() {
-		if !updateCheckDue() {
+		if !automaticUpdatesEnabled() || !updateCheckDue() {
 			return
 		}
 		recordUpdateCheck()
@@ -91,7 +91,9 @@ func (s *Service) CheckAndInstallUpdate(_ struct{}, _ *struct{}) error {
 		if !isNewerVersion(appVersion, release.TagName) {
 			return
 		}
-		installRelease(release)
+		if automaticUpdatesEnabled() {
+			installRelease(release)
+		}
 	}()
 	return nil
 }
@@ -473,6 +475,9 @@ func tryRecoverPendingUpdate() {
 		return
 	}
 
+	if !automaticUpdatesEnabled() {
+		return
+	}
 	log.Printf("startup: found pending update %s (running %s), attempting recovery install", tag, appVersion)
 	if err := scheduleInstall(tag, msiPath, 3); err != nil {
 		log.Printf("startup: recovery install failed: %v", err)
@@ -622,4 +627,12 @@ func downloadUpdate(url string) (string, error) {
 		return "", fmt.Errorf("writing %s: %w", path, err)
 	}
 	return path, nil
+}
+
+func autoUpdatePreferencePath() (string, error) {
+	dir, err := updateStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "auto-update-disabled"), nil
 }

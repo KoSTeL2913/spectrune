@@ -9,6 +9,8 @@ func (s *Service) refreshDomainRoutesLocked() error {
 	if err != nil {
 		return err
 	}
-	s.bridge.UpdateIncludedDomainLists(cfg.IncludedDomainLists)
+	s.bridge.UpdateSelection(cfg.IncludedApps, cfg.IncludedDomainLists)
 	return nil
 }
+
+func (s *Service) validateDomainRoutesLocked(_ map[string]DomainRoute) error { return nil }

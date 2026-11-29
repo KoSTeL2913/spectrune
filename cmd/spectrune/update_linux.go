@@ -80,7 +80,7 @@ func checkForUpdateOnLaunch() {
 // path, not a user pressing a button (that's CheckForUpdateNow below).
 func (s *Service) CheckAndInstallUpdate(_ struct{}, _ *struct{}) error {
 	go func() {
-		if !updateCheckDue() {
+		if !automaticUpdatesEnabled() || !updateCheckDue() {
 			return
 		}
 		recordUpdateCheck()
@@ -92,7 +92,9 @@ func (s *Service) CheckAndInstallUpdate(_ struct{}, _ *struct{}) error {
 		if !isNewerVersion(appVersion, release.TagName) {
 			return
 		}
-		installRelease(release)
+		if automaticUpdatesEnabled() {
+			installRelease(release)
+		}
 	}()
 	return nil
 }
@@ -365,4 +367,8 @@ func downloadUpdate(url string) (string, error) {
 		return "", fmt.Errorf("writing %s: %w", path, err)
 	}
 	return path, nil
+}
+
+func autoUpdatePreferencePath() (string, error) {
+	return filepath.Join(updateStateDir, "auto-update-disabled"), nil
 }

@@ -703,6 +703,13 @@ const webUIHTML = `<!DOCTYPE html>
     </div>
 
     <div class="settings-section">
+      <div class="theme-panel-row">
+        <span class="theme-panel-label" id="settings-auto-update-label" data-i18n="settingsAutoUpdate">Automatic updates</span>
+        <label class="switch">
+          <input type="checkbox" id="settings-auto-update-toggle" aria-labelledby="settings-auto-update-label" disabled>
+          <span class="switch-slider"></span>
+        </label>
+      </div>
       <div class="about-row">
         <img class="app-tile" src="` + appTileURI + `" width="40" height="40" alt="">
         <div class="about-text">
@@ -896,7 +903,7 @@ var I18N = {
     add: 'Add…', edit: 'Edit…', apps: 'Apps…', domains: 'Domains…', delete: 'Delete',
     connectedShort: 'Connected', connectingShort: 'Connecting…', errorShort: 'Error',
     domainRoute: 'Route', domainRouteDefault: 'Use profile selection', domainRouteHint: 'Route this list through the selected connection. The connection must be active. Changes apply immediately.',
-    routingFullTunnel: 'All traffic', routingAppsCount: 'Apps: %d', routingDomainListsCount: 'Domain lists: %d',
+    routingFullTunnel: 'All traffic', routingDisabledListsCount: 'Disabled lists: %d', routingAppsCount: 'Apps: %d', routingDomainListsCount: 'Domain lists: %d',
     connect: 'Connect', disconnect: 'Disconnect',
     confirmDelete: 'Delete profile "%s"?',
     back: 'Back', addProfile: 'Add profile', editProfile: 'Edit profile',
@@ -911,6 +918,7 @@ var I18N = {
     appsTakenNote: 'Apps routed by connected profile(s) %s are hidden.',
     settingsTitle: 'Settings', settingsLanguage: 'Language',
     settingsAutostart: 'Launch on Windows startup',
+    settingsAutoUpdate: 'Automatic updates',
     updateVersionLine: 'Version %%VERSION%%', updateCheckButton: 'Check for updates',
     updateChecking: 'Checking…', updateUpToDate: 'Up to date (%s)',
     updateAvailable: 'Updating to %s…', updateCheckFailed: 'Update check failed: %s',
@@ -963,7 +971,7 @@ var I18N = {
     add: 'Добавить…', edit: 'Изменить…', apps: 'Приложения…', domains: 'Домены…', delete: 'Удалить',
     connectedShort: 'Подключено', connectingShort: 'Подключение…', errorShort: 'Ошибка',
     domainRoute: 'Маршрут', domainRouteDefault: 'По выбору в профилях', domainRouteHint: 'Направлять этот список через выбранное подключение. Подключение должно быть активно. Изменения применяются сразу.',
-    routingFullTunnel: 'Весь трафик', routingAppsCount: 'Приложений: %d', routingDomainListsCount: 'Списков доменов: %d',
+    routingFullTunnel: 'Весь трафик', routingDisabledListsCount: 'Выключено списков: %d', routingAppsCount: 'Приложений: %d', routingDomainListsCount: 'Списков доменов: %d',
     connect: 'Подключить', disconnect: 'Отключить',
     confirmDelete: 'Удалить профиль «%s»?',
     back: 'Назад', addProfile: 'Новый профиль', editProfile: 'Изменение профиля',
@@ -978,6 +986,7 @@ var I18N = {
     appsTakenNote: 'Скрыты приложения, которые уже идут через подключённые профили: %s.',
     settingsTitle: 'Настройки', settingsLanguage: 'Язык',
     settingsAutostart: 'Запускать при старте Windows',
+    settingsAutoUpdate: 'Автообновление',
     updateVersionLine: 'Версия %%VERSION%%', updateCheckButton: 'Проверить обновления',
     updateChecking: 'Проверка…', updateUpToDate: 'Актуальная версия (%s)',
     updateAvailable: 'Обновление до %s…', updateCheckFailed: 'Ошибка проверки: %s',
@@ -1540,7 +1549,7 @@ function importDroppedConfFile(file) {
   reader.onload = function() {
     var text = String(reader.result);
     var doImport = function() {
-      saveProfile(name, text, [], false, '').then(function() {
+      saveProfile(name, text, [], [], false, '').then(function() {
         refreshProfiles();
       }).catch(showListError);
     };
@@ -1557,10 +1566,11 @@ function importDroppedConfFile(file) {
 // routing-mode subtitle ("All traffic" vs "Apps: N") — shares
 // includedPreviewCache (declared below) with the existing under-the-
 // Connect-button preview rather than fetching separately.
-function routingSummaryText(apps, domainLists) {
+function routingSummaryText(apps, domainLists, disabledLists) {
   var parts = [];
   if (apps && apps.length) parts.push(tf('routingAppsCount', apps.length));
   if (domainLists && domainLists.length) parts.push(tf('routingDomainListsCount', domainLists.length));
+  if (disabledLists) parts.push(tf('routingDisabledListsCount', disabledLists));
   return parts.length ? parts.join(' · ') : t('routingFullTunnel');
 }
 
@@ -1580,7 +1590,7 @@ function fillRoutingSummary(el, selection) {
     });
     el.appendChild(icons);
   }
-  el.appendChild(document.createTextNode(routingSummaryText(apps, selection.domainLists)));
+  el.appendChild(document.createTextNode(routingSummaryText(apps, selection.domainLists, selection.disabledLists)));
 }
 
 function loadRoutingSummaryInto(name, el) {
@@ -1590,7 +1600,7 @@ function loadRoutingSummaryInto(name, el) {
     return;
   }
   loadProfile(name).then(function(details) {
-    var selection = {apps: details.IncludedApps || [], domainLists: details.IncludedDomainLists || []};
+    var selection = {apps: details.IncludedApps || [], domainLists: details.EffectiveDomainLists || details.IncludedDomainLists || [], disabledLists: details.DisabledDomainLists || 0};
     includedPreviewCache[name] = selection;
     if (el.isConnected) fillRoutingSummary(el, selection);
   }).catch(function() { /* leave blank — not worth an error popup for a subtitle */ });
@@ -1621,7 +1631,7 @@ function refreshIncludedAppsPreview() {
     if (includedPreviewCache[n] !== undefined || includedPreviewLoading[n]) return;
     includedPreviewLoading[n] = true;
     loadProfile(n).then(function(details) {
-      includedPreviewCache[n] = {apps: details.IncludedApps || [], domainLists: details.IncludedDomainLists || []};
+      includedPreviewCache[n] = {apps: details.IncludedApps || [], domainLists: details.EffectiveDomainLists || details.IncludedDomainLists || [], disabledLists: details.DisabledDomainLists || 0};
       refreshIncludedAppsPreview();
     }).catch(function() { /* retried on the next poll tick */ })
       .finally(function() { delete includedPreviewLoading[n]; });
@@ -1657,7 +1667,7 @@ function includedAppsIcons(selection) {
   if (apps.length === 0) {
     var note = document.createElement('div');
     note.className = 'included-apps-fulltunnel';
-    note.textContent = routingSummaryText(apps, selection.domainLists);
+    note.textContent = routingSummaryText(apps, selection.domainLists, selection.disabledLists);
     return note;
   }
   var icons = document.createElement('div');
@@ -1672,7 +1682,9 @@ function includedAppsIcons(selection) {
   return icons;
 }
 
+var pendingStatusRefresh;
 function refreshStatus() {
+  if (pendingStatusRefresh) return pendingStatusRefresh;
   // Must return this promise, not just kick it off — toggleConnectRow's
   // click handler chains .finally(...) after .then(refreshStatus) specifically
   // so state.connectBusy doesn't clear until state.connected has
@@ -1684,7 +1696,7 @@ function refreshStatus() {
   // "already connected" error. Confirmed live 2026-09-10 on the Windows
   // VM: three rapid clicks on Connect, one of them got through as a
   // real duplicate call despite the busy-flag guard.
-  return getState().then(function(s) {
+  pendingStatusRefresh = getState().then(function(s) {
     // getState succeeding proves the service is reachable right now —
     // if the last refreshProfiles() attempt failed (service was down at
     // the time, or any other transient IPC error), retry it here so the
@@ -1731,7 +1743,8 @@ function refreshStatus() {
       state.connectBusy = false;
       updateProfileRowStates();
     });
-  }).catch(showListError);
+  }).catch(showListError).finally(function() { pendingStatusRefresh = null; });
+  return pendingStatusRefresh;
 }
 
 function showListError(err) {
@@ -2338,7 +2351,6 @@ function renderDomainsList() {
     var cb = document.createElement('input');
     cb.type = 'checkbox';
     cb.checked = !!enabledSet[name];
-    cb.onchange = function() { toggleDomainList(name); };
     var slider = document.createElement('span');
     slider.className = 'switch-slider';
     label.appendChild(cb);
@@ -2361,8 +2373,9 @@ function renderDomainsList() {
     delBtn.onclick = function() {
       showConfirm(tf('domainListConfirmDelete', name), function() {
         deleteDomainList(name).then(function() {
+          includedPreviewCache = {};
           state.includedDomainLists = state.includedDomainLists.filter(function(n) { return n !== name; });
-                  refreshDomainLists();
+          refreshDomainLists();
         }).catch(showEditError);
       });
     };
@@ -2379,14 +2392,32 @@ function renderDomainsList() {
       option.textContent = profile + (Object.prototype.hasOwnProperty.call(state.active, profile) ? '' : ' (' + t('statusOff') + ')');
       route.appendChild(option);
     });
-    route.value = state.domainRoutes[name] || '';
-    cb.disabled = !!route.value;
-    if (route.value) cb.checked = route.value === $('edit-name').value.trim();
-    route.onchange = function() {
+    var binding = state.domainRoutes[name];
+    var owner = typeof binding === 'string' ? binding : (binding && binding.Profile) || '';
+    var disabled = !!(binding && binding.Disabled);
+    route.value = owner;
+    cb.setAttribute('aria-label', name);
+    if (owner) cb.checked = !disabled;
+
+    function saveBinding(profile, disable) {
       route.disabled = true;
-      setDomainRoute(name, route.value).then(function() { refreshDomainLists(); }).catch(function(err) {
-        route.disabled = false; route.value = state.domainRoutes[name] || ''; showEditError(err);
+      cb.disabled = true;
+      setDomainRoute(name, profile, disable).then(function() {
+        includedPreviewCache = {};
+        refreshDomainLists();
+      }).catch(function(err) {
+        route.disabled = false;
+        cb.disabled = false;
+        route.value = owner;
+        cb.checked = owner ? !disabled : !!enabledSet[name];
+        showEditError(err);
       });
+    }
+
+    route.onchange = function() { saveBinding(route.value, disabled && !!route.value); };
+    cb.onchange = function() {
+      if (owner) saveBinding(owner, !cb.checked);
+      else toggleDomainList(name);
     };
     li.appendChild(route);
     li.appendChild(editBtn);
@@ -2783,6 +2814,14 @@ function openSettings() {
   $('settings-overlay').style.display = 'flex';
   $('settings-toggle-btn').classList.add('active');
   renderUpdateStatus();
+  if (!autoUpdateRequest) {
+    var toggle = $('settings-auto-update-toggle');
+    toggle.disabled = true;
+    autoUpdateRequest = getAutoUpdateEnabled().then(function(enabled) {
+      toggle.checked = enabled;
+      toggle.disabled = false;
+    }).catch(showListError).finally(function() { autoUpdateRequest = null; });
+  }
   // getAutostartEnabled only exists on Windows (autostart_windows.go) —
   // the daemon already starts itself on Linux via systemd, this toggle
   // is purely about the GUI/tray front-end reappearing after login.
@@ -2863,6 +2902,18 @@ $('settings-close').onclick = closeSettings;
 $('settings-overlay').addEventListener('click', function(e) {
   if (e.target === $('settings-overlay')) closeSettings();
 });
+var autoUpdateRequest = null;
+$('settings-auto-update-toggle').onchange = function() {
+  var toggle = this, enabled = toggle.checked;
+  toggle.disabled = true;
+  autoUpdateRequest = setAutoUpdateEnabled(enabled).catch(function(err) {
+    toggle.checked = !enabled;
+    showListError(err);
+  }).finally(function() {
+    toggle.disabled = false;
+    autoUpdateRequest = null;
+  });
+};
 $('settings-autostart-toggle').onchange = function() {
   var checked = $('settings-autostart-toggle').checked;
   setAutostartEnabled(checked).catch(function(err) {
